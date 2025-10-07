@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lector de códigos de barra - simple</title>
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#16a34a;--muted:#9aa6b2}
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, Arial, sans-serif;background:linear-gradient(180deg,#071024 0%, #07192c 100%);color:#e6eef6}
+    .wrap{max-width:920px;margin:24px auto;padding:18px;background:rgba(255,255,255,0.03);border-radius:12px;box-shadow:0 6px 30px rgba(2,6,23,0.6)}
+    h1{margin:0 0 6px;font-size:20px}
+    p.lead{margin:0 0 16px;color:var(--muted)}
+    .grid{display:grid;grid-template-columns:1fr 320px;gap:14px}
+    .video-wrap{position:relative;border-radius:8px;overflow:hidden;background:#000;height:480px;display:flex;align-items:center;justify-content:center}
+    video{width:100%;height:100%;object-fit:cover}
+    #overlay{position:absolute;inset:0;pointer-events:none}
+    .controls{padding:8px}
+    label{display:block;font-size:13px;margin:8px 0 6px}
+    select,input[type=range],button{width:100%;padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.06);background:transparent;color:inherit}
+    button.primary{background:var(--accent);color:#042514;border:none;margin-top:8px}
+    .right{padding:8px}
+    .result{background:rgba(255,255,255,0.02);padding:10px;border-radius:8px;min-height:56px}
+    .meta{font-size:13px;color:var(--muted);margin-top:8px}
+    .small{font-size:13px;color:var(--muted)}
+    footer{margin-top:12px;font-size:13px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Lector de códigos de barra (webcam)</h1>
+    <p class="lead">Simple, pensado para leer etiquetas pequeñas ("bolsitas"). Usa el detector nativo si está disponible y ZXing como respaldo. Asegurate de acercar la cámara y centrar la etiqueta en el rectángulo.</p>
+
+    <div class="grid">
+      <div>
+        <div class="video-wrap">
+          <video id="video" autoplay playsinline></video>
+          <canvas id="overlay"></canvas>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <div style="flex:1">
+            <label for="cameraSelect">Cámara</label>
+            <select id="cameraSelect"></select>
+          </div>
+          <div style="width:140px">
+            <label for="zoomRange">Zoom (si soporta)</label>
+            <input id="zoomRange" type="range" min="1" max="4" step="0.1" value="1">
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <button id="toggleTorch">Encender linterna</button>
+          <button id="startBtn" class="primary">Iniciar</button>
+          <button id="stopBtn">Detener</button>
+        </div>
+      </div>
+
+      <aside class="right">
+        <div class="controls">
+          <label>Resultado</label>
+          <div id="result" class="result">-- ninguno --</div>
+
+          <div class="meta">
+            <div><strong>Formato:</strong> <span id="format">-</span></div>
+            <div><strong>Última lectura:</strong> <span id="time">-</span></div>
+          </div>
+
+          <label for="cropSize" style="margin-top:10px">Tamaño de área de lectura (%)</label>
+          <input id="cropSize" type="range" min="20" max="80" value="45">
+
+          <p class="small" style="margin-top:10px">Consejos: acerque la cámara, incline ligeramente la bolsa si el código es curvo, aumente el tamaño del área de lectura si la etiqueta queda fuera del centro.</p>
+        </div>
+      </aside>
+    </div>
+
+    <footer>Hecho simple — compatible con navegadores modernos. Si no funciona en tu dispositivo, prueba en Chrome o Edge y concede permisos de cámara.</footer>
+  </div>
+
+  <script type="module">
+    // Intentamos usar BarcodeDetector nativo cuando exista, si no, usamos ZXing.
+    let selectedDeviceId = null;
+    let stream = null;
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const ctx = overlay.getContext('2d');
+    const cameraSelect = document.getElementById('cameraSelect');
+    const resultEl = document.getElementById('result');
+    const formatEl = document.getElementById('format');
+    const timeEl = document.getElementById('time');
+    const cropSizeInput = document.getElementById('cropSize');
+    const zoomRange = document.getElementById('zoomRange');
+    const toggleTorchBtn = document.getElementById('toggleTorch');
+    let useTorch = false;
+
+    // ZXing fallback
+    let BrowserMultiFormatReader = null;
+    let zxingReader = null;
+
+    try {
+      // import dinamico: si falla, catch
+      const mod = await import('https://unpkg.com/@zxing/library@0.18.6/esm/index.js');
+      BrowserMultiFormatReader = mod.BrowserMultiFormatReader || mod.MultiFormatReader;
+    } catch(e){
+      // no importa, fallback más simple
+      console.warn('No se pudo cargar ZXing desde CDN (si es necesario).', e);
+    }
+
+    // Detectamos dispositivos y llenamos select
+    async function enumerateCameras(){
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter(d=>d.kind==='videoinput');
+      cameraSelect.innerHTML = '';
+      videoInputs.forEach((d, i)=>{
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.text = d.label || `Cámara ${i+1}`;
+        cameraSelect.appendChild(opt);
+      });
+      if(videoInputs[0]) selectedDeviceId = videoInputs[0].deviceId;
+    }
+
+    cameraSelect.addEventListener('change', ()=>{
+      selectedDeviceId = cameraSelect.value;
+      startCamera();
+    });
+
+    document.getElementById('startBtn').addEventListener('click', startCamera);
+    document.getElementById('stopBtn').addEventListener('click', stopCamera);
+    toggleTorchBtn.addEventListener('click', toggleTorch);
+
+    async function startCamera(){
+      stopCamera();
+      const constraints = {
+        audio: false,
+        video: {
+          deviceId: selectedDeviceId ? { exact: selectedDeviceId } : undefined,
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          facingMode: 'environment'
+        }
+      };
+      try{
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+        await video.play();
+        // update camera list labels (some labels become available after permission)
+        await enumerateCameras();
+        // configure overlay canvas size
+        overlay.width = video.videoWidth || video.clientWidth;
+        overlay.height = video.videoHeight || video.clientHeight;
+        // try configure zoom control from track capabilities
+        configureZoomControl();
+        // start scan loop
+        scanLoop();
+      }catch(err){
+        alert('Error al acceder a la cámara: '+err.message);
+        console.error(err);
+      }
+    }
+
+    function stopCamera(){
+      if(stream){
+        stream.getTracks().forEach(t=>t.stop());
+        stream = null;
+      }
+      if(video){ video.pause(); video.srcObject = null; }
+    }
+
+    function configureZoomControl(){
+      zoomRange.value = 1;
+      const track = stream?.getVideoTracks()[0];
+      if(!track) return;
+      const capabilities = track.getCapabilities?.();
+      if(capabilities && capabilities.zoom){
+        zoomRange.min = capabilities.zoom.min || 1;
+        zoomRange.max = capabilities.zoom.max || 4;
+        zoomRange.step = capabilities.zoom.step || 0.1;
+        zoomRange.oninput = ()=>{
+          track.applyConstraints({ advanced:[{zoom: parseFloat(zoomRange.value)}] });
+        }
+      } else {
+        // no soporta zoom: usamos un control visual (sin efecto real)
+        zoomRange.oninput = ()=>{};
+      }
+
+      // torch availability
+      const torchSupported = capabilities && capabilities.torch;
+      toggleTorchBtn.style.display = torchSupported ? 'inline-block' : 'none';
+    }
+
+    async function toggleTorch(){
+      const track = stream?.getVideoTracks()[0];
+      if(!track) return;
+      try{
+        useTorch = !useTorch;
+        await track.applyConstraints({ advanced:[{ torch: useTorch }] });
+        toggleTorchBtn.textContent = useTorch ? 'Apagar linterna' : 'Encender linterna';
+      }catch(e){
+        console.warn('Torch no soportada o no disponible', e);
+      }
+    }
+
+    // Uso preferente de BarcodeDetector nativo
+    const hasNative = 'BarcodeDetector' in window;
+    let barcodeDetector = null;
+    if(hasNative){
+      try{
+        barcodeDetector = new BarcodeDetector({formats: ['ean_13','ean_8','code_128','code_39','code_93','upc_e','upc_a']});
+      }catch(e){
+        console.warn('BarcodeDetector error', e);
+        barcodeDetector = null;
+      }
+    }
+
+    // Si cargamos ZXing, creamos lector
+    if(BrowserMultiFormatReader){
+      try{
+        zxingReader = new BrowserMultiFormatReader();
+      }catch(e){ console.warn('ZXing init error', e); }
+    }
+
+    let scanning = false;
+    let lastResult = '';
+
+    async function scanLoop(){
+      if(!video || video.readyState < 2) { requestAnimationFrame(scanLoop); return; }
+      scanning = true;
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
+      ctx.clearRect(0,0,overlay.width,overlay.height);
+
+      // draw center box for user guidance
+      const cropPercent = parseFloat(cropSizeInput.value)/100;
+      const boxW = overlay.width * cropPercent;
+      const boxH = overlay.height * (cropPercent * 0.5 + 0.1); // rect aspect
+      const boxX = (overlay.width - boxW)/2;
+      const boxY = (overlay.height - boxH)/2;
+      ctx.strokeStyle = 'rgba(22,163,74,0.9)';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+      // capture the crop, scale up to help reading small barcodes
+      const tmp = document.createElement('canvas');
+      const scale = Math.min(3, Math.max(1.5, 1920/overlay.width));
+      tmp.width = Math.floor(boxW * scale);
+      tmp.height = Math.floor(boxH * scale);
+      const tctx = tmp.getContext('2d');
+      tctx.drawImage(video, boxX, boxY, boxW, boxH, 0, 0, tmp.width, tmp.height);
+
+      // (opcional) increase contrast slightly
+      try{
+        const img = tctx.getImageData(0,0,tmp.width,tmp.height);
+        // quick contrast boost
+        const factor = 1.15; // slight
+        for(let i=0;i<img.data.length;i+=4){
+          img.data[i] = truncate((img.data[i]-128)*factor + 128);
+          img.data[i+1] = truncate((img.data[i+1]-128)*factor + 128);
+          img.data[i+2] = truncate((img.data[i+2]-128)*factor + 128);
+        }
+        tctx.putImageData(img,0,0);
+      }catch(e){ /* ignore if cross-origin */ }
+
+      // Try native BarcodeDetector first
+      if(barcodeDetector){
+        try{
+          const bitmap = await createImageBitmap(tmp);
+          const detections = await barcodeDetector.detect(bitmap);
+          if(detections && detections.length){
+            const d = detections[0];
+            showResult(d.rawValue, d.format || 'nativo');
+            // draw location
+            if(d.boundingBox){
+              ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+              ctx.lineWidth = 2;
+              ctx.strokeRect(boxX + d.boundingBox.x*(boxW/tmp.width), boxY + d.boundingBox.y*(boxH/tmp.height), d.boundingBox.width*(boxW/tmp.width), d.boundingBox.height*(boxH/tmp.height));
+            }
+            requestAnimationFrame(scanLoop);
+            return;
+          }
+        }catch(e){ /* fallthrough to zxing */ }
+      }
+
+      // ZXing fallback: decode from canvas data
+      if(zxingReader){
+        try{
+          // ZXing has helper decodeFromImage; we convert canvas to blob and pass as image
+          const blob = await new Promise(res=>tmp.toBlob(res,'image/png'));
+          const img = new Image();
+          const url = URL.createObjectURL(blob);
+          await new Promise((resolve,reject)=>{ img.onload = resolve; img.onerror = reject; img.src = url; });
+          try{
+            const luminanceSource = zxingReader.createLuminanceSource ? null : null;
+            const code = await zxingReader.decodeFromImage(img);
+            if(code && code.text){
+              showResult(code.text, code.format?.formatName || 'zxing');
+              URL.revokeObjectURL(url);
+              requestAnimationFrame(scanLoop);
+              return;
+            }
+          }catch(e){ /* no code found */ }
+          URL.revokeObjectURL(url);
+        }catch(e){ console.warn('ZXing decode error', e); }
+      }
+
+      // ninguna lectura
+      requestAnimationFrame(scanLoop);
+    }
+
+    function showResult(text, fmt){
+      if(text === lastResult) return; // evita repeticiones constantes
+      lastResult = text;
+      resultEl.textContent = text;
+      formatEl.textContent = fmt || '-';
+      timeEl.textContent = new Date().toLocaleTimeString();
+      // breve animación
+      resultEl.animate([{transform:'scale(0.98)'},{transform:'scale(1)'}],{duration:180, easing:'ease-out'});
+    }
+
+    function truncate(v){ return Math.max(0, Math.min(255, Math.round(v))); }
+
+    // initialize
+    await enumerateCameras();
+
+    // start automatically if user wants
+    // helpers: enable start on load for convenience (comment if undesired)
+    // startCamera();
+
+    // accessibility: stop camera when page hidden
+    document.addEventListener('visibilitychange', ()=>{ if(document.hidden) stopCamera(); });
+  </script>
+</body>
+</html>
